@@ -15,6 +15,8 @@ the old values back). The part's pod gets its annotation bumped so it restarts w
            infra/chat-keys.py's file (`set -a; . FILE; set +a` first)
   chat-openrouter                         hermit-jarvis's OpenRouter key for the conversation search's query embeddings:
            HERMIT_OPENROUTER_KEY=env:OPENROUTER_API
+  chat-gemini                             hermit-jarvis's Gemini API key for gemini-4-neon@claude (real-time budget gate):
+           HERMIT_GEMINI_KEY=env:GEMINI_API_KEY
   chat-db-magpie, chat-db-hermit          chat-db's role logins (basic-auth: username, password)
   chat-db-s3                              chat-db's Barman store: ACCESS_KEY_ID, SECRET_ACCESS_KEY
 Prints names only, never a value."""
@@ -30,6 +32,7 @@ PARTS = {  # part → (file, Secret name, manifest under k8s/ whose pod restarts
     "chat-magpie": ("chat-magpie.enc.yaml", "chat-magpie", "chat/magpie.yaml", "services/secrets-rev-chat-magpie"),
     "chat-hermit": ("chat-hermit.enc.yaml", "chat-hermit", "chat/hermit.yaml", "services/secrets-rev-chat-hermit"),
     "chat-openrouter": ("chat-openrouter.enc.yaml", "chat-openrouter", "chat/hermit.yaml", "services/secrets-rev-chat-openrouter"),
+    "chat-gemini": ("chat-gemini.enc.yaml", "chat-gemini", None, None),
     # hermit-jarvis's token to Jarvis 4's fabric hermit (FABRIC_HERMIT_GATEWAY_TOKEN; jarvis4 docs/PLAN-fabric.md)
     "chat-hermit-fabric": ("chat-hermit-fabric.enc.yaml", "chat-hermit-fabric", "chat/hermit.yaml", "services/secrets-rev-chat-hermit-fabric"),
     # CloudNativePG reads these itself (no pod to restart)
