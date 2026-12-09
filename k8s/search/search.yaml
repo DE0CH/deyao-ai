@@ -52,6 +52,9 @@ spec:
             - { name: INDEX_INTERVAL_S, value: "300" }  # nothing pokes it after an archive: a finished session is searchable within 5 min
             - { name: BACKUP_INTERVAL_H, value: "24" }
             - { name: DRAIN_MS, value: "6000" }  # > readiness period × failureThreshold
+            - { name: MALLOC_ARENA_MAX, value: "2" }  # prevent glibc 32-arena RSS retention across 5-min syncs
+            - { name: MALLOC_TRIM_THRESHOLD_, value: "65536" }
+            - { name: NODE_OPTIONS, value: "--max-old-space-size=256" }  # keep V8 heap bounded beside off-heap int8 slabs
             - { name: POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
             - { name: MEMORY_LIMIT, valueFrom: { resourceFieldRef: { resource: limits.memory } } }
           envFrom: [{ secretRef: { name: search-secrets } }]
@@ -60,7 +63,7 @@ spec:
           startupProbe: { httpGet: { path: /healthz, port: 8090 }, periodSeconds: 5, failureThreshold: 180 }
           livenessProbe: { httpGet: { path: /healthz, port: 8090 }, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 6 }
           readinessProbe: { httpGet: { path: /readyz, port: 8090 }, periodSeconds: 2, timeoutSeconds: 3, failureThreshold: 2 }
-          resources: { requests: { cpu: 50m, memory: 384Mi }, limits: { cpu: 500m, memory: 1Gi } }  # outside the control plane: hard memory and CPU caps; 448Mi was OOM-killed at 80k chunks while an index run reloaded the vectors (2026-10-21)
+          resources: { requests: { cpu: 50m, memory: 512Mi }, limits: { cpu: 500m, memory: 1280Mi } }  # incremental int8 slabs + bounded V8/glibc arenas; 1280Mi fits 9Gi services ResourceQuota even under 3-pod rolling surge
           securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] }, seccompProfile: { type: RuntimeDefault } }
       volumes:
         - { name: data, persistentVolumeClaim: { claimName: search-data } }

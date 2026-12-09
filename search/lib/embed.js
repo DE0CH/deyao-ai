@@ -55,6 +55,24 @@ async function rerank(query, documents, topN) {
 }
 
 const vecToBlob = (v) => Buffer.from(v.buffer, v.byteOffset, v.byteLength);
-const blobToVec = (b) => new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
+// Zero-copy view when 4-byte aligned; copies into reusable scratch (or fresh Float32Array if omitted) otherwise.
+function blobToVec(b, scratch) {
+  if (!b || !b.byteLength || (b.byteLength & 3)) return new Float32Array(0);
+  const len = b.byteLength >>> 2;
+  if ((b.byteOffset & 3) === 0 && !scratch) {
+    // Copy only when caller wants an owned Float32Array (e.g. cached in Map) to avoid pinning a large slab Buffer
+    const out = new Float32Array(len);
+    out.set(new Float32Array(b.buffer, b.byteOffset, len));
+    return out;
+  }
+  if (scratch && scratch.length === len) {
+    if ((b.byteOffset & 3) === 0) return new Float32Array(b.buffer, b.byteOffset, len);
+    new Uint8Array(scratch.buffer, scratch.byteOffset, b.byteLength).set(new Uint8Array(b.buffer, b.byteOffset, b.byteLength));
+    return scratch;
+  }
+  const out = new Float32Array(len);
+  new Uint8Array(out.buffer).set(new Uint8Array(b.buffer, b.byteOffset, b.byteLength));
+  return out;
+}
 
 module.exports = { embedDocs, embedQuery, rerank, vecToBlob, blobToVec, EMBED_MODEL, EMBED_DIMS, RERANK_MODEL };

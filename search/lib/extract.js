@@ -15,12 +15,23 @@ const OVERLAP_CHARS = 200;     // when ONE segment is longer than a chunk and ha
 const THINKING_CHARS = 700;
 const TOOL_INPUT_CHARS = 900;
 const TOOL_RESULT_CHARS = 1100;
+const MAX_TEXT_CHARS = 65536;  // cap giant pasted text blocks so one message cannot explode chunk memory
+const PRECAP_CHARS = 32768;    // pre-cap tool/thinking strings before running stripBlobs() regex
+const MAX_LINE_BYTES = 4 * 1024 * 1024; // skip pathological multi-MB JSONL lines (e.g. inline base64 images)
 
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex").slice(0, 32);
 
 // head + tail of a long text: a command's useful output is usually its start (what it did) and
 // its end (the result / the error)
 function trim(text, max) {
+  const t = String(text || "");
+  if (t.length <= max) return t;
+  const head = Math.floor(max * 0.6), tail = max - head;
+  return `${t.slice(0, head)}\n…[${t.length - max} chars trimmed]…\n${t.slice(-tail)}`;
+}
+
+// Fast head+tail cap before regex/JSON work so multi-MB fields never stall V8 or blow RSS.
+function preCap(text, max = PRECAP_CHARS) {
   const t = String(text || "");
   if (t.length <= max) return t;
   const head = Math.floor(max * 0.6), tail = max - head;
@@ -43,19 +54,19 @@ function stripInjected(t) {
 function toolInputText(name, input) {
   if (!input || typeof input !== "object") return "";
   const i = input;
-  if (name === "Bash") return `${i.description ? `# ${i.description}\n` : ""}$ ${i.command || ""}`;
-  if (name === "Write") return `${i.file_path}\n${i.content || ""}`;
-  if (name === "Edit") return `${i.file_path}\n- ${i.old_string || ""}\n+ ${i.new_string || ""}`;
+  if (name === "Bash") return `${i.description ? `# ${i.description}\n` : ""}$ ${preCap(i.command || "")}`;
+  if (name === "Write") return `${i.file_path}\n${preCap(i.content || "")}`;
+  if (name === "Edit") return `${i.file_path}\n- ${preCap(i.old_string || "")}\n+ ${preCap(i.new_string || "")}`;
   if (name === "Read") return String(i.file_path || "");
-  if (name === "Agent" || name === "Task") return `${i.description || ""}\n${i.prompt || ""}`;
+  if (name === "Agent" || name === "Task") return `${i.description || ""}\n${preCap(i.prompt || "")}`;
   if (name === "AskUserQuestion") return (i.questions || []).map((q) => `${q.question} [${(q.options || []).map((o) => o.label).join(" | ")}]`).join("\n");
-  return Object.entries(i).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
+  return Object.entries(i).map(([k, v]) => `${k}: ${preCap(typeof v === "string" ? v : JSON.stringify(v), 4096)}`).join("\n");
 }
 
 function toolResultText(content) {
-  if (typeof content === "string") return content;
+  if (typeof content === "string") return preCap(content);
   if (!Array.isArray(content)) return "";
-  return content.map((b) => (b && b.type === "text" ? b.text : b && b.type === "image" ? "[image]" : "")).filter(Boolean).join("\n");
+  return preCap(content.map((b) => (b && b.type === "text" ? preCap(b.text) : b && b.type === "image" ? "[image]" : "")).filter(Boolean).join("\n"));
 }
 
 // One JSONL entry -> segments [{stream, label, text}] (+ title/meta side info)
@@ -69,10 +80,11 @@ function entrySegments(e, toolNames) {
   for (const b of blocks) {
     if (!b || typeof b !== "object") continue;
     if (b.type === "text") {
-      const t = e.type === "user" ? stripInjected(b.text) : String(b.text || "").trim();
+      const rawText = preCap(b.text, MAX_TEXT_CHARS);
+      const t = e.type === "user" ? stripInjected(rawText) : rawText.trim();
       if (t) segs.push({ stream: "msg", label: `${side}${e.type === "user" ? "Deyao" : "Claude"}`, text: stripBlobs(t) });
     } else if (b.type === "thinking") {
-      const t = String(b.thinking || "").trim();
+      const t = preCap(b.thinking, PRECAP_CHARS).trim();
       if (t) segs.push({ stream: "msg", label: `${side}Claude (thinking)`, text: trim(stripBlobs(t), THINKING_CHARS) });
     } else if (b.type === "tool_use") {
       toolNames.set(b.id, b.name);
@@ -123,11 +135,14 @@ async function extractTranscript(file, { skipUuid } = {}) {
   const chunks = [], uuids = [], toolNames = new Map();
   const msg = new Packer("msg", chunks), tool = new Packer("tool", chunks);
   const meta = { title: null, sessionId: null, firstTs: null, lastTs: null, cwd: null, model: null, relay: false, entries: 0 };
-  const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });
+  const stream = fs.createReadStream(file, { encoding: "utf8" });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
   let line = 0, firstUser = true;
   for await (const raw of rl) {
     line++;
     if (!raw || raw[0] !== "{") continue;
+    // Pathological single-line payloads (e.g. >4 MiB inline base64 images) can spike V8 >200 MiB during JSON.parse.
+    if (raw.length > MAX_LINE_BYTES) continue;
     let e; try { e = JSON.parse(raw); } catch { continue; } // a torn last line of a live transcript
     if (e.type === "ai-title" && e.aiTitle) meta.title = meta.customTitle || e.aiTitle;
     if (e.type === "custom-title" && e.customTitle) meta.title = meta.customTitle = e.customTitle;

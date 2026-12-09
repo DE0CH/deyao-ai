@@ -85,7 +85,7 @@ app.get("/status", async (req, res) => {
   const span = db.prepare("SELECT min(date) first, max(date) last FROM chunks WHERE date IS NOT NULL").get();
   const self = lease.read(`run:${POD}`) || {};
   const replica = { pod: POD, started: STARTED, role: writer ? "writer" : "reader", draining, memory: memory(), restartsInPod: self.restarts || 0, restartedAfter: self.restartedAfter || null, kubernetes: await kube.ownPod().catch((e) => ({ error: e.message })) };
-  res.json({ ok: true, ...counts, kinds, sessions_by_state: states, span, vectorsLoaded: searcher.ids.length, embedModel: EMBED_MODEL, rerankModel: RERANK_MODEL,
+  res.json({ ok: true, ...counts, kinds, sessions_by_state: states, span, vectorsLoaded: searcher.vectorCount, embedModel: EMBED_MODEL, rerankModel: RERANK_MODEL,
     replica, writer: lease.current(), previousReplica: lease.previousRun(), indexVersion: lease.indexVersion(), indexer: writer ? indexer.status : (lease.read("indexer_status") || indexer.status) });
 });
 
@@ -124,7 +124,7 @@ function startWriter() {
   writerStarted = true;
   indexer.run();
   setInterval(() => { if (writer && !draining) indexer.run(); }, Math.max(60, +(process.env.INDEX_INTERVAL_S || 600)) * 1000).unref();
-  if (!process.env.LOCAL_ROOT) dbcopy.backupLoop(db, path.basename(DB_FILE), process.env, log, () => writer && !draining);
+  if (!process.env.LOCAL_ROOT) dbcopy.backupLoop(db, path.basename(DB_FILE), process.env, log, () => writer && !draining && !indexer.running && !searcher.loading);
 }
 
 async function shutdown(signal) {
@@ -159,7 +159,7 @@ async function main() {
   searcher = new Searcher(db, log);
   await searcher.load();
   indexer = new Indexer(db, source.fromEnv(), log);
-  indexer.onChange = () => { searcher.load(); try { lease.bumpIndexVersion(); seenVersion = lease.indexVersion(); } catch (e) { log(`index version: ${e.message}`); } };
+  indexer.onChange = async () => { await searcher.load(); try { lease.bumpIndexVersion(); seenVersion = lease.indexVersion(); } catch (e) { log(`index version: ${e.message}`); } };
   log(`memory after load: ${JSON.stringify(memory())}`);
   const port = +(process.env.PORT || 8090);
   server = app.listen(port, process.env.HOST || "0.0.0.0", () => {

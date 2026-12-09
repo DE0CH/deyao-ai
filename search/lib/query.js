@@ -51,10 +51,54 @@ function parseQuery(q) {
   return { phrases: phrases.map(toFts).filter(Boolean), words: [...new Set(loose.map(toFts).filter(Boolean))], highlight: [...new Set(highlight)] };
 }
 
+const SLAB_ROWS = 16384; // 16 MiB Int8Array + 64 KiB scale + 64 KiB Int32 ids per slab
+const COMPACT_DEAD_RATIO = 0.15;
+const COMPACT_DEAD_MIN = 4096;
+
+function makeSlab(cap, d) {
+  return { q8: new Int8Array(cap * d), scale: new Float32Array(cap), ids: new Int32Array(cap), len: 0, cap };
+}
+
+// Fixed-capacity min-heap for top-K (score, id) selection with zero full-index sort allocations.
+class TopK {
+  constructor(k) { this.k = k; this.scores = new Float64Array(k); this.ids = new Int32Array(k); this.size = 0; }
+  push(id, score) {
+    const s = this.scores, ids = this.ids;
+    if (this.size < this.k) {
+      let i = this.size++;
+      while (i > 0) {
+        const p = (i - 1) >>> 1;
+        if (s[p] <= score) break;
+        s[i] = s[p]; ids[i] = ids[p]; i = p;
+      }
+      s[i] = score; ids[i] = id;
+      return;
+    }
+    if (score <= s[0]) return;
+    let i = 0;
+    const half = this.k >>> 1;
+    while (i < half) {
+      let c = (i << 1) + 1;
+      const r = c + 1;
+      if (r < this.k && s[r] < s[c]) c = r;
+      if (score <= s[c]) break;
+      s[i] = s[c]; ids[i] = ids[c]; i = c;
+    }
+    s[i] = score; ids[i] = id;
+  }
+  sortedIds() {
+    const out = [];
+    for (let i = 0; i < this.size; i++) out.push({ id: this.ids[i], score: this.scores[i] });
+    out.sort((a, b) => b.score - a.score);
+    return out.map((x) => x.id);
+  }
+}
+
 class Searcher {
   constructor(db, log = console.log) {
     this.qcache = new Map(); // query text -> vector (the same query is re-run on every filter change)
-    this.db = db; this.log = log; this.ids = []; this.rowOf = new Map(); this.q8 = new Int8Array(0); this.scale = new Float32Array(0);
+    this.db = db; this.log = log;
+    this.slabs = []; this.liveCount = 0; this.totalSlots = 0; this.maxId = -1;
     this.q = {
       byIds: (n) => db.prepare(`SELECT c.id, c.sid, c.dir, c.title, c.source, c.kind, c.date, c.ts, c.file, c.line_from lineFrom, c.line_to lineTo, c.text FROM chunks c WHERE c.id IN (${Array(n).fill("?").join(",")})`),
       session: db.prepare("SELECT sid, title, dir, source, machine_id machineId, date, first_ts firstTs, last_ts lastTs, model FROM sessions WHERE sid = ?"),
@@ -64,34 +108,105 @@ class Searcher {
     this.loading = null; this.reloadAgain = false; // load() is async: the caller awaits the first one
   }
 
-  // reads the vectors page by page (PAGE rows, yielding to the event loop between pages, so a reload never stalls
-  // the requests this replica is serving) into a fresh int8 matrix, then swaps it in; one load at a time (a request
-  // for another during a load runs once more after it)
+  get vectorCount() { return this.liveCount; }
+  get vectorBytes() { let b = 0; for (const sl of this.slabs) b += sl.len * EMBED_DIMS; return b; }
+
+  // Incrementally syncs the slabbed int8 vector store with SQLite (tombstones deleted ids in a zero-alloc
+  // merge-join, appends new rows with id > maxId into 16 MiB slabs, and compacts in-place only when tombstones
+  // exceed 15%), avoiding the 2x full-matrix double-buffering spike on every 5-minute crawl.
   load() {
     if (this.loading) { this.reloadAgain = true; return this.loading; }
     this.loading = this._load().finally(() => { this.loading = null; if (this.reloadAgain) { this.reloadAgain = false; this.load(); } });
     return this.loading;
   }
 
+  _append(id, v, d) {
+    let sl = this.slabs[this.slabs.length - 1];
+    if (!sl || sl.len >= sl.cap) {
+      sl = makeSlab(SLAB_ROWS, d);
+      this.slabs.push(sl);
+    }
+    const idx = sl.len++;
+    sl.scale[idx] = v.length === d ? quantize(v, sl.q8, idx * d) : 0;
+    sl.ids[idx] = id;
+    this.liveCount++;
+    this.totalSlots++;
+    if (id > this.maxId) this.maxId = id;
+  }
+
+  _compact(d) {
+    let ws = 0, wi = 0;
+    for (let rs = 0; rs < this.slabs.length; rs++) {
+      const src = this.slabs[rs];
+      for (let ri = 0; ri < src.len; ri++) {
+        const id = src.ids[ri];
+        if (id < 0) continue;
+        if (ws !== rs || wi !== ri) {
+          const dst = this.slabs[ws];
+          dst.ids[wi] = id;
+          dst.scale[wi] = src.scale[ri];
+          dst.q8.set(src.q8.subarray(ri * d, (ri + 1) * d), wi * d);
+        }
+        wi++;
+        if (wi >= this.slabs[ws].cap) { this.slabs[ws].len = wi; ws++; wi = 0; }
+      }
+    }
+    if (wi > 0) { this.slabs[ws].len = wi; this.slabs.length = ws + 1; }
+    else { this.slabs.length = ws; }
+    this.totalSlots = this.liveCount;
+  }
+
   async _load() {
     const t0 = Date.now(), d = EMBED_DIMS, PAGE = 2000;
-    const n = this.db.prepare("SELECT count(*) n FROM chunks c JOIN emb e ON e.hash = c.hash AND e.model = ?").get(EMBED_MODEL).n;
-    const q8 = new Int8Array(n * d), scale = new Float32Array(n), ids = new Array(n), rowOf = new Map();
+    const scratch = new Float32Array(d);
+    let tombstoned = 0, added = 0;
+
+    // 1. If we already have slabs, tombstone any deleted chunks with id <= maxId via a zero-alloc merge-join.
+    //    If a previously-unembedded row with id <= maxId now has an embedding (e.g. after a billing top-up),
+    //    drop the slabs first (zero 2x double-buffering) and reload cleanly in Step 2.
+    if (this.totalSlots > 0) {
+      const iter = this.db.prepare("SELECT c.id FROM chunks c JOIN emb e ON e.hash = c.hash AND e.model = ? WHERE c.id <= ? ORDER BY c.id").iterate(EMBED_MODEL, this.maxId);
+      let next = iter.next();
+      let dbId = next.done ? Infinity : next.value.id;
+      let ops = 0, lateEmbedded = false;
+      outer: for (let si = 0; si < this.slabs.length; si++) {
+        const sl = this.slabs[si];
+        for (let k = 0; k < sl.len; k++) {
+          const id = sl.ids[k];
+          if (id < 0) continue;
+          if (dbId < id) { lateEmbedded = true; break outer; }
+          if (dbId === id) { next = iter.next(); dbId = next.done ? Infinity : next.value.id; }
+          else { sl.ids[k] = -1; sl.scale[k] = 0; this.liveCount--; tombstoned++; }
+          if (++ops >= 16384) { ops = 0; await new Promise((res) => setImmediate(res)); }
+        }
+      }
+      if (!lateEmbedded && !next.done) lateEmbedded = true;
+      if (!next.done && iter.return) iter.return();
+      if (lateEmbedded) {
+        this.slabs = []; this.liveCount = 0; this.totalSlots = 0; this.maxId = -1; tombstoned = 0;
+      } else {
+        const dead = this.totalSlots - this.liveCount;
+        if (dead >= COMPACT_DEAD_MIN && dead / Math.max(1, this.totalSlots) >= COMPACT_DEAD_RATIO) {
+          this._compact(d);
+        }
+      }
+    }
+
+    // 2. Append any newly embedded rows with id > maxId (page by page, zero per-row ArrayBuffer.slice).
     const page = this.db.prepare("SELECT c.id, e.vec FROM chunks c JOIN emb e ON e.hash = c.hash AND e.model = ? WHERE c.id > ? ORDER BY c.id LIMIT ?");
-    let i = 0, last = -1;
-    while (i < n) {
-      const rows = page.all(EMBED_MODEL, last, Math.min(PAGE, n - i));
+    let last = this.maxId;
+    for (;;) {
+      const rows = page.all(EMBED_MODEL, last, PAGE);
       if (!rows.length) break;
       for (const r of rows) {
-        const v = blobToVec(r.vec);
-        if (v.length === d) scale[i] = quantize(v, q8, i * d);
-        ids[i] = r.id; rowOf.set(r.id, i); i++; last = r.id;
+        const v = blobToVec(r.vec, scratch);
+        this._append(r.id, v, d);
+        last = r.id;
+        added++;
       }
       await new Promise((res) => setImmediate(res));
     }
-    // rows deleted during the load leave the tail short; rows added wait for the next load
-    this.q8 = i === n ? q8 : q8.subarray(0, i * d); this.scale = i === n ? scale : scale.subarray(0, i); this.ids = i === n ? ids : ids.slice(0, i); this.rowOf = rowOf;
-    this.log(`vectors loaded: ${i} in ${Date.now() - t0} ms (${Math.round(this.q8.byteLength / 1048576)} MB int8)`);
+    this.log(`vectors synced: ${this.liveCount} live (+${added}, -${tombstoned}, ${this.slabs.length} slabs) in ${Date.now() - t0} ms (${Math.round(this.vectorBytes / 1048576)} MB int8)`);
   }
 
   // id -> exact Float32Array, read from SQLite (into `into`, skipping what it already has)
@@ -137,14 +252,33 @@ class Searcher {
 
   // -> [{id, score}] best first, exact cosine scores; `vecs` collects the exact vectors read (dedupe reuses them)
   semanticLeg(qvec, f, hasFilter, vecs = new Map()) {
-    const n = this.ids.length, d = EMBED_DIMS, m = this.q8, scale = this.scale, approx = new Float32Array(n);
-    for (let i = 0, o = 0; i < n; i++, o += d) { let s = 0; for (let j = 0; j < d; j++) s += m[o + j] * qvec[j]; approx[i] = s * scale[i]; }
-    let allowed = null;
-    if (hasFilter) allowed = new Set(this.db.prepare(`SELECT c.id FROM chunks c WHERE 1=1${f.where}`).all(...f.params).map((r) => r.id));
-    const idx = [];
-    for (let i = 0; i < n; i++) if (!allowed || allowed.has(this.ids[i])) idx.push(i);
-    idx.sort((a, b) => approx[b] - approx[a]);
-    const cand = idx.slice(0, LEG * OVERSAMPLE).map((i) => this.ids[i]);
+    const d = EMBED_DIMS, top = new TopK(LEG * OVERSAMPLE);
+    let iter = null, next = null, allowedId = Infinity;
+    if (hasFilter) {
+      iter = this.db.prepare(`SELECT c.id FROM chunks c WHERE 1=1${f.where} ORDER BY c.id`).iterate(...f.params);
+      next = iter.next();
+      allowedId = next.done ? Infinity : next.value.id;
+    }
+    try {
+      for (let si = 0; si < this.slabs.length; si++) {
+        const sl = this.slabs[si], m = sl.q8, scale = sl.scale, ids = sl.ids;
+        for (let i = 0, o = 0; i < sl.len; i++, o += d) {
+          const id = ids[i];
+          if (id < 0) continue;
+          if (hasFilter) {
+            while (allowedId < id) { next = iter.next(); allowedId = next.done ? Infinity : next.value.id; }
+            if (allowedId !== id) continue;
+            next = iter.next(); allowedId = next.done ? Infinity : next.value.id;
+          }
+          let s = 0;
+          for (let j = 0; j < d; j++) s += m[o + j] * qvec[j];
+          top.push(id, s * scale[i]);
+        }
+      }
+    } finally {
+      if (iter && !next.done && iter.return) iter.return();
+    }
+    const cand = top.sortedIds();
     this.exactVecs(cand, vecs);
     return cand.filter((id) => vecs.has(id)).map((id) => ({ id, score: dot(vecs.get(id), qvec) })).sort((a, b) => b.score - a.score).slice(0, LEG);
   }
@@ -157,7 +291,7 @@ class Searcher {
     const kw = mode === "semantic" ? [] : this.keywordLeg(pq, f);
     timing.keyword = Date.now() - t0;
     let sem = []; const vecs = new Map();
-    if (mode !== "keyword" && this.ids.length) {
+    if (mode !== "keyword" && this.liveCount) {
       try { const t = Date.now(); let qv = this.qcache.get(q); if (!qv) { qv = await embedQuery(q); this.qcache.set(q, qv); if (this.qcache.size > 200) this.qcache.delete(this.qcache.keys().next().value); } timing.embed = Date.now() - t; sem = this.semanticLeg(qv, f, hasFilter, vecs); }
       catch (e) { notes.push(`semantic leg unavailable: ${e.message}`); }
     }

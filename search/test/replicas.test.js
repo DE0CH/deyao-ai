@@ -33,13 +33,32 @@ test("semantic leg: int8 candidates + exact rescore = the exact float ranking", 
     }
   })();
   const s = new Searcher(db, () => {}); await s.load();
-  assert.equal(s.q8.byteLength, 3000 * EMBED_DIMS);
+  assert.equal(s.vectorCount, 3000);
+  assert.equal(s.vectorBytes, 3000 * EMBED_DIMS);
   const got = s.semanticLeg(center, { where: "", params: [] }, false);
   const want = vecs.map((v, i) => ({ id: i + 1, score: dot(v, center) })).sort((a, b) => b.score - a.score).slice(0, got.length);
   assert.deepEqual(got.map((x) => x.id), want.map((x) => x.id));
   assert.ok(Math.abs(got[0].score - want[0].score) < 1e-6);
+  // filtered semantic leg uses lockstep streaming merge-join
+  const filtered = s.semanticLeg(center, { where: " AND c.id <= ?", params: [500] }, true);
+  assert.ok(filtered.length > 0 && filtered.every((x) => x.id <= 500));
+  // incremental sync: delete rows + insert new row without double-buffering
+  db.prepare("DELETE FROM chunks WHERE id <= 10").run();
+  const extraH = crypto.randomBytes(8).toString("hex");
+  const { lastInsertRowid: extraId } = ins.run("t-extra", extraH);
+  emb.run(extraH, EMBED_MODEL, vecToBlob(center));
+  await s.load();
+  assert.equal(s.vectorCount, 2991);
+  const after = s.semanticLeg(center, { where: "", params: [] }, false);
+  assert.equal(after[0].id, Number(extraId));
+  assert.ok(!after.some((x) => x.id <= 10));
+  // in-place compaction collapses tombstones cleanly
+  s._compact(EMBED_DIMS);
+  assert.equal(s.totalSlots, 2991);
+  assert.equal(s.vectorCount, 2991);
+  assert.equal(s.semanticLeg(center, { where: "", params: [] }, false)[0].id, Number(extraId));
   // dedupe drops an exact duplicate
-  assert.equal(s.dedupe([{ id: 1, score: 1 }, { id: 1, score: 0.9 }]).length, 1);
+  assert.equal(s.dedupe([{ id: 11, score: 1 }, { id: 11, score: 0.9 }]).length, 1);
 });
 
 test("writer lease: one holder, clean handover, lapse after a kill, run records", () => {

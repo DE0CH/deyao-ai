@@ -92,7 +92,8 @@ class Indexer {
       insUuid: d.prepare("INSERT OR IGNORE INTO uuids(uuid, grp) VALUES (?,?)"),
       insFile: d.prepare("INSERT OR REPLACE INTO files(path, etag, size, grp, indexed_at, chunks, note) VALUES (?,?,?,?,?,?,?)"),
       insSession: d.prepare("INSERT OR REPLACE INTO sessions(sid, title, dir, source, machine_id, date, first_ts, last_ts, cwd, model, meta) VALUES (?,?,?,?,?,?,?,?,?,?,?)"),
-      missing: d.prepare("SELECT c.hash, c.title, c.text FROM chunks c LEFT JOIN emb e ON e.hash = c.hash AND e.model = ? WHERE e.hash IS NULL GROUP BY c.hash"),
+      missingCount: d.prepare("SELECT count(DISTINCT c.hash) n FROM chunks c LEFT JOIN emb e ON e.hash = c.hash AND e.model = ? WHERE e.hash IS NULL"),
+      missingPage: d.prepare("SELECT c.hash, c.title, c.text FROM chunks c LEFT JOIN emb e ON e.hash = c.hash AND e.model = ? WHERE e.hash IS NULL GROUP BY c.hash LIMIT ?"),
       insEmb: d.prepare("INSERT OR REPLACE INTO emb(hash, model, vec) VALUES (?,?,?)"),
     };
   }
@@ -126,8 +127,10 @@ class Indexer {
       if (memberEnd(e.name)) return "stop";
       if (e.type !== "file") return;
       if (e.name === "session.json") { sawMeta = true; return metaTmp; }
-      if (!classifyMember(f.path, e.name)) return;
+      const cm = classifyMember(f.path, e.name);
+      if (!cm) return;
       members.push({ name: e.name, size: e.size });
+      if (cm.type === "doc" && e.size > DOC_MAX) return;
       const local = path.join(this.extractDir, `${this.extracted.size}-${path.basename(e.name).replace(/[^\w.-]/g, "_")}`);
       this.extracted.set(`${f.path}/${e.name}`, local);
       return local;
@@ -199,7 +202,7 @@ class Indexer {
       catch (e) { this.log(`group ${g}: ${e.message}`); this.status.lastError = `${g}: ${e.message}`; }
       this.status.progress = `${++done}/${order.length}`;
     }
-    if (this.stopping) { if (done && this.onChange) this.onChange(); return; }
+    if (this.stopping) { if (done && this.onChange) await this.onChange(); return; }
     this.status.state = "embedding";
     const embedded = await this._embed();
     this.db.exec("DELETE FROM emb WHERE hash NOT IN (SELECT hash FROM chunks)");
@@ -208,7 +211,7 @@ class Indexer {
     if (embedded !== null) { this.status.lastError = null; this.status.billing = false; }
     delete this.status.progress;
     this.log(`index run: ${JSON.stringify(this.status.lastRun)}`);
-    if ((order.length || gone.length || embedded) && this.onChange) this.onChange();
+    if ((order.length || gone.length || embedded) && this.onChange) await this.onChange();
   }
 
   // stop at the next group / embedding batch (each is its own transaction, so the index stays consistent and the next
@@ -261,23 +264,28 @@ class Indexer {
     })();
   }
 
-  // embeds every chunk text that has no vector yet; null = failed (the keyword index still works)
+  // embeds every chunk text that has no vector yet in bounded pages (never materializes the whole backlog in RAM);
+  // null = failed (the keyword index still works)
   async _embed() {
-    const todo = this.q.missing.all(EMBED_MODEL);
-    if (!todo.length) return 0;
-    const batches = []; let cur = [], chars = 0;
-    for (const t of todo) { if (cur.length >= 48 || chars > 60000) { batches.push(cur); cur = []; chars = 0; } cur.push(t); chars += t.text.length; }
-    if (cur.length) batches.push(cur);
+    const total = this.q.missingCount.get(EMBED_MODEL).n;
+    if (!total) return 0;
     let n = 0, failed = null;
-    await pool(batches, 4, async (b) => {
-      if (failed || this.stopping) return;
-      try {
-        const vecs = await embedDocs(b.map((t) => `Session: ${t.title}\n${t.text}`));
-        this.db.transaction(() => b.forEach((t, i) => this.q.insEmb.run(t.hash, EMBED_MODEL, vecToBlob(vecs[i]))))();
-        n += b.length; this.status.progress = `${n}/${todo.length} embedded`;
-      } catch (e) { failed = e; }
-    });
-    if (failed) { this.status.lastError = `embedding: ${failed.message}`; this.status.billing = !!failed.billing; this.log(`embedding failed after ${n}/${todo.length}: ${failed.message}`); return null; }
+    while (!failed && !this.stopping) {
+      const page = this.q.missingPage.all(EMBED_MODEL, 192);
+      if (!page.length) break;
+      const batches = []; let cur = [], chars = 0;
+      for (const t of page) { if (cur.length >= 48 || chars > 60000) { batches.push(cur); cur = []; chars = 0; } cur.push(t); chars += t.text.length; }
+      if (cur.length) batches.push(cur);
+      await pool(batches, 4, async (b) => {
+        if (failed || this.stopping) return;
+        try {
+          const vecs = await embedDocs(b.map((t) => `Session: ${t.title}\n${t.text}`));
+          this.db.transaction(() => b.forEach((t, i) => this.q.insEmb.run(t.hash, EMBED_MODEL, vecToBlob(vecs[i]))))();
+          n += b.length; this.status.progress = `${n}/${total} embedded`;
+        } catch (e) { failed = e; }
+      });
+    }
+    if (failed) { this.status.lastError = `embedding: ${failed.message}`; this.status.billing = !!failed.billing; this.log(`embedding failed after ${n}/${total}: ${failed.message}`); return null; }
     return n;
   }
 }
