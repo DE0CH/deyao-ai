@@ -43,7 +43,7 @@ spec:
       securityContext: { fsGroup: 65532 }
       containers:
         - name: search
-          image: ghcr.io/de0ch/services-search:sha-33e77c1044af@sha256:a9b46906be3800959a7f8d68fdaa01c4bba251568fff496a8f5a60752024d19d
+          image: ghcr.io/de0ch/services-search:sha-78a0622972dc@sha256:a67f9f933370f1962a57e9ecfbcb184e6de91c1ddcf0bcbc9594e35cd9a1cd69
           ports: [{ containerPort: 8090 }]
           env:
             - { name: PORT, value: "8090" }
