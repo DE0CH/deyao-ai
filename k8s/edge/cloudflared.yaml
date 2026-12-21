@@ -50,6 +50,8 @@ spec:
       ports: [{ port: 8090 }]
     - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: icloud-search } }, podSelector: { matchLabels: { app: icloud-search } } }]
       ports: [{ port: 8091 }]
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: lean-forge } }, podSelector: { matchLabels: { app: lean-forge } } }]
+      ports: [{ port: 3000 }]
     - to: [{ podSelector: { matchLabels: { app: dsh-web } } }]
       ports: [{ port: 8095 }]
     - to: [{ podSelector: { matchLabels: { app: pigeon } } }]
