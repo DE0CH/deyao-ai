@@ -46,6 +46,8 @@ spec:
       ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
     - to: [{ podSelector: { matchLabels: { app: search } } }]
       ports: [{ port: 8090 }]
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: transcript-db } }, podSelector: { matchLabels: { app: transcript-db } } }]
+      ports: [{ port: 8090 }]
     - to: [{ podSelector: { matchLabels: { app: dsh-web } } }]
       ports: [{ port: 8095 }]
     - to: [{ podSelector: { matchLabels: { app: pigeon } } }]
