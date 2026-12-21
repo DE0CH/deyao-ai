@@ -48,6 +48,8 @@ spec:
       ports: [{ port: 8090 }]
     - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: transcript-db } }, podSelector: { matchLabels: { app: transcript-db } } }]
       ports: [{ port: 8090 }]
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: icloud-search } }, podSelector: { matchLabels: { app: icloud-search } } }]
+      ports: [{ port: 8091 }]
     - to: [{ podSelector: { matchLabels: { app: dsh-web } } }]
       ports: [{ port: 8095 }]
     - to: [{ podSelector: { matchLabels: { app: pigeon } } }]

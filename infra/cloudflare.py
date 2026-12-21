@@ -110,11 +110,12 @@ def main():
     tunnels = call("GET", f"/accounts/{ACCOUNT}/cfd_tunnel?name={TUNNEL}&is_deleted=false")
     tun = tunnels[0] if tunnels else call("POST", f"/accounts/{ACCOUNT}/cfd_tunnel", {"name": TUNNEL, "config_src": "cloudflare"})
     call("PUT", f"/accounts/{ACCOUNT}/cfd_tunnel/{tun['id']}/configurations", {"config": {"ingress": [
+        {"hostname": "icloud.deyaochen.com", "service": "http://icloud-search.icloud-search.svc.cluster.local:8091"},
         {"hostname": SEARCH_HOST, "service": SEARCH_ORIGIN}, {"hostname": DSH_HOST, "service": DSH_ORIGIN},
         {"hostname": CHAT_HOST, "service": CHAT_ORIGIN}, {"hostname": CHAT_GW_HOST, "service": CHAT_GW_ORIGIN},
         {"service": "http_status:404"}]}})
     vals["TUNNEL_TOKEN"] = call("GET", f"/accounts/{ACCOUNT}/cfd_tunnel/{tun['id']}/token")
-    for host in (SEARCH_HOST, DSH_HOST, CHAT_HOST, CHAT_GW_HOST):
+    for host in ("icloud.deyaochen.com", SEARCH_HOST, DSH_HOST, CHAT_HOST, CHAT_GW_HOST):
         rec = {"type": "CNAME", "name": host, "content": f"{tun['id']}.cfargotunnel.com", "proxied": True,
                "comment": "tunnel services (DE0CH/deyao-ai)"}
         recs = call("GET", f"/zones/{ZONE}/dns_records?name={host}")
